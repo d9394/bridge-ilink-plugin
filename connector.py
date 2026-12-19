@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -478,7 +479,6 @@ async def main():
             await asyncio.sleep(5)
 
 
-_MEDIA_ITEM_TYPES = {2: "image", 3: "file"}
 _MEDIA_MAX_BYTES = 40 * 1024 * 1024  # cap before base64 (~53MB) hits the 64MB WS limit
 
 
@@ -492,51 +492,59 @@ def _sniff_mime(data: bytes) -> str:
     return "application/octet-stream"
 
 
-def _find_urls(obj) -> list:
-    """Recursively collect http(s) strings from a raw media item dict."""
-    urls = []
-    def walk(o):
-        if isinstance(o, dict):
-            for v in o.values():
-                walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v)
-        elif isinstance(o, str) and o.startswith(("http://", "https://")):
-            urls.append(o)
-    walk(obj)
-    return urls
+def _decrypt_media(enc: bytes, aes_key_b64: str) -> bytes:
+    """WeChat CDN blob: AES-128-ECB, key = fromhex(b64decode(aes_key)),
+    PKCS7 unpad. aes_key b64-decodes to 32 hex chars -> 16-byte key."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    key = bytes.fromhex(base64.b64decode(aes_key_b64).decode())
+    dec = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    out = dec.update(enc) + dec.finalize()
+    if out:
+        pad = out[-1]
+        if 1 <= pad <= 16:
+            out = out[:-pad]
+    return out
 
 
-async def _fetch_media_bytes(media_item: dict, sender, logger) -> bytes:
-    """Pull file bytes out of a raw image_item/file_item: try every URL found,
-    first plain, then with the ilink bearer token. Returns b"" on failure."""
-    headers_plain = {}
-    headers_auth = {}
-    if sender is not None and getattr(sender, "token", ""):
-        headers_auth = {
-            "Authorization": f"Bearer {sender.token}",
-            "AuthorizationType": "ilink_bot_token",
-        }
-    for headers in (headers_plain, headers_auth):
-        for url in _find_urls(media_item):
-            try:
-                async with aiohttp.ClientSession() as s:
-                    async with s.get(url, headers=headers or None,
-                                     timeout=aiohttp.ClientTimeout(total=60)) as r:
-                        if r.status != 200:
-                            continue
-                        ct = r.headers.get("Content-Type", "")
-                        data = await r.read()
-                        # Skip HTML error pages / empty bodies.
-                        if data and len(data) <= _MEDIA_MAX_BYTES and "text/html" not in ct:
-                            return data
-                        if data and len(data) > _MEDIA_MAX_BYTES:
-                            logger.warning("media too big (%d B): %s", len(data), url[:80])
-                            return b""
-            except Exception as e:
-                logger.warning("media fetch failed %s: %s", url[:80], e)
-    return b""
+async def _fetch_media_bytes(media_item: dict, logger) -> bytes:
+    """Download + decrypt a WeChat CDN media item.
+
+    Structure (from live raw dump, file msg = item_list[].type 4):
+      file_item = {file_name, md5, len, media: {full_url, aes_key}}
+    Returns b"" on failure. Falls back to raw bytes when no aes_key."""
+    media = media_item.get("media", {}) or {}
+    url = media.get("full_url", "")
+    if not url:
+        logger.warning("media item has no full_url: %s", json.dumps(media_item, ensure_ascii=False)[:300])
+        return b""
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, headers={"User-Agent": "MicroMessenger"},
+                             timeout=aiohttp.ClientTimeout(total=180)) as r:
+                if r.status != 200:
+                    logger.warning("media download http %d", r.status)
+                    return b""
+                enc = await r.read()
+    except Exception as e:
+        logger.warning("media download failed: %s", e)
+        return b""
+    if len(enc) > _MEDIA_MAX_BYTES:
+        logger.warning("media too big (%d B)", len(enc))
+        return b""
+    aes_key_b64 = media.get("aes_key", "")
+    if not aes_key_b64:
+        return enc  # not encrypted
+    try:
+        data = _decrypt_media(enc, aes_key_b64)
+    except Exception as e:
+        logger.warning("media decrypt failed: %s", e)
+        return b""
+    md5 = str(media_item.get("md5", "")).lower()
+    got = hashlib.md5(data).hexdigest()
+    if md5 and got != md5:
+        logger.warning("media md5 mismatch: got %s want %s", got, md5)
+        return b""
+    return data
 
 
 async def _on_ilink_message(ws: aiohttp.ClientWebSocketResponse, msg, logger: logging.Logger,
@@ -576,21 +584,23 @@ async def _on_ilink_message(ws: aiohttp.ClientWebSocketResponse, msg, logger: lo
 
     # Media (image/file): dig the raw item out, fetch the bytes, forward as
     # file_data so bridge-main stages it and replies with a download link.
+    # Live structure: file msg = item_list[].type 4 carrying file_item
+    # (image_item expected to mirror it). Detect by item payload, not type.
     raw = getattr(msg, "raw", {}) or {}
     media_type, media_item = "", None
     for item in raw.get("item_list", []) or []:
-        item_type = item.get("type")
-        if item_type in _MEDIA_ITEM_TYPES:
-            media_type = _MEDIA_ITEM_TYPES[item_type]
-            media_item = item.get("image_item" if item_type == 2 else "file_item", {}) or {}
+        if item.get("file_item"):
+            media_type, media_item = "file", item["file_item"] or {}
+            break
+        if item.get("image_item"):
+            media_type, media_item = "image", item["image_item"] or {}
             break
     if media_type:
         logger.info("media msg (%s) raw: %s", media_type,
                     json.dumps(raw, ensure_ascii=False)[:4000])
-        sender = (sender_holder or {}).get("sender")
-        data = await _fetch_media_bytes(media_item, sender, logger)
+        data = await _fetch_media_bytes(media_item, logger)
         payload["message_type"] = media_type
-        file_name = (media_item.get("name") or media_item.get("file_name")
+        file_name = (media_item.get("file_name") or media_item.get("name")
                      or media_item.get("filename") or "")
         if media_type == "image" and not file_name:
             file_name = f"image_{int(time.time())}.jpg"
