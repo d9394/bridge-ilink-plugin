@@ -586,7 +586,7 @@ async def _on_ilink_message(ws: aiohttp.ClientWebSocketResponse, msg, logger: lo
             break
     if media_type:
         logger.info("media msg (%s) raw: %s", media_type,
-                    json.dumps(raw, ensure_ascii=False)[:2000])
+                    json.dumps(raw, ensure_ascii=False)[:4000])
         sender = (sender_holder or {}).get("sender")
         data = await _fetch_media_bytes(media_item, sender, logger)
         payload["message_type"] = media_type
@@ -603,6 +603,14 @@ async def _on_ilink_message(ws: aiohttp.ClientWebSocketResponse, msg, logger: lo
             logger.info("media fetched: %s (%d B)", file_name, len(data))
         else:
             logger.warning("media bytes not obtainable for %s", file_name)
+    elif not msg.text_content:
+        # Empty-content message: WeChat file/image arrives from the poll as
+        # type=1 with NO text and unknown media fields. Treat it as media
+        # (bridge replies a clear notice) and dump the raw structure so the
+        # real media fields can be located.
+        logger.info("empty msg raw: %s", json.dumps(raw, ensure_ascii=False)[:4000])
+        payload["message_type"] = "file"
+        payload["file_name"] = f"wxfile_{int(time.time())}.bin"
 
     try:
         await ws.send_json(payload)
